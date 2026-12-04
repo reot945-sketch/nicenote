@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="ナイスノート">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>ナイスノート</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#777;font-family:-apple-system,sans-serif;-webkit-user-select:none;user-select:none}
+.bar{position:fixed;left:0;right:0;height:44px;background:#333;display:flex;align-items:center;gap:6px;padding:0 6px;z-index:10;overflow-x:auto;white-space:nowrap;-webkit-overflow-scrolling:touch}
+#bar1{top:0}
+#bar2{top:44px;background:#444;display:none}
+body.edit #bar2{display:flex}
+.bar button,.bar select,.btn{font-size:14px;padding:6px 8px;color:#000;background:#eee;border:0;border-radius:4px;flex:none}
+.bar button.on{background:#7cb8ff}
+.btn{display:inline-block}
+#info{color:#fff;font-size:14px;min-width:64px;text-align:center;flex:none}
+.sw{width:26px;height:26px;border-radius:50%;border:3px solid #444;padding:0;flex:none}
+.sw.on{border-color:#fff}
+.lbl{color:#fff;font-size:12px;flex:none}
+.bar input[type=range]{width:90px;flex:none}
+#stage{position:absolute;top:44px;bottom:0;left:0;right:0;overflow:auto;-webkit-overflow-scrolling:touch}
+body.edit #stage{top:88px}
+#wrap{position:relative;display:none;margin:10px auto;background:#fff;box-shadow:0 0 6px rgba(0,0,0,.5)}
+#draw{position:absolute;left:0;top:0}
+#empty{color:#fff;text-align:center;margin-top:120px;font-size:15px;padding:0 20px}
+#panel{display:none;position:fixed;top:44px;left:0;right:0;bottom:0;background:#fff;z-index:20;overflow:auto}
+body.edit #panel{top:88px}
+#panel .row{display:flex;align-items:center;gap:6px;padding:8px;border-bottom:1px solid #ddd;font-size:15px}
+#panel .name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#panel button{font-size:15px;padding:6px 10px}
+</style>
+</head>
+<body>
+<div class="bar" id="bar1">
+  <label class="btn">PDF追加<input type="file" id="file" accept="application/pdf" multiple style="display:none"></label>
+  <button onclick="addBlank()">白紙</button>
+  <button onclick="go(-1)">◀</button>
+  <span id="info">-</span>
+  <button onclick="go(1)">▶</button>
+  <button onclick="togglePanel()">ページ</button>
+  <button id="bMode" onclick="setMode(mode === 'read' ? 'edit' : 'read')">読み出し</button>
+  <button onclick="exportPdf()">書き出し</button>
+</div>
+<div class="bar" id="bar2">
+  <button id="t_pen" class="on" onclick="setTool('pen')">ペン</button>
+  <button id="t_hl" onclick="setTool('hl')">蛍光</button>
+  <button id="t_text" onclick="setTool('text')">文字</button>
+  <button id="t_eraser" onclick="setTool('eraser')">消しゴム</button>
+  <select id="eraseMode" onchange="eraseMode=this.value">
+    <option value="stroke">線ごと消す</option>
+    <option value="area">触れた所だけ</option>
+  </select>
+  <button id="t_lasso" onclick="setTool('lasso')">なげなわ</button>
+  <span id="lassoBtns" style="display:none">
+    <button onclick="selDelete()">選択削除</button>
+    <button onclick="selCopy()">コピー</button>
+    <button onclick="selPaste()">貼り付け</button>
+  </span>
+  <span id="swatches"></span>
+  <span class="lbl">太さ</span><input type="range" id="rWidth" min="1" max="24" step="0.5" value="2.5" oninput="widthPx=Number(this.value)">
+  <span class="lbl">文字</span><input type="range" id="rText" min="10" max="60" step="1" value="18" oninput="textPx=Number(this.value)">
+  <button onclick="undo()">戻す</button>
+  <button onclick="redo()">やり直す</button>
+</div>
+<div id="stage">
+  <div id="empty">「PDF追加」でPDF（iCloud Driveも可）を開くか、「白紙」でページを作ってください</div>
+  <div id="wrap"><canvas id="base"></canvas><canvas id="draw"></canvas></div>
+</div>
+<div id="panel"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.16.105/pdf.worker.min.js';
+
+var COLORS = ['#000000', '#e02020', '#2060e0', '#1a9e3a', '#f08a00', '#8a2be2', '#ff69b4', '#ffffff'];
+var HL_COLORS = ['#ffff00', '#7cfc00', '#ff8c00', '#00e5ff', '#ff69b4'];
+var BLANK_W = 595, BLANK_H = 842; // A4（PDFの単位）
+
+var docs = {};      // docId -> {id, name, bytes, pdf}
+var items = [];     // 表示順: [{id, docId, pageIndex}] または {id, blank:true}
+var strokes = {};   // itemId -> [線や文字]
+var history = {};   // itemId -> {undo:[], redo:[]}
+var cur = 0;
+var mode = 'read';
+var tool = 'pen', eraseMode = 'stroke', color = '#000000', hlColor = '#ffff00';
+var widthPx = 2.5, textPx = 18;
+var current = null, displayW = 1, displayH = 1, renderSeq = 0, saveTimer = null, swipe = null;
+var sel = null, lassoPts = null, moving = null, clipboard = null; // なげなわ用
+
+var stage = document.getElementById('stage');
+var wrap = document.getElementById('wrap');
+var baseCanvas = document.getElementById('base');
+var drawCanvas = document.getElementById('draw');
+var bctx = baseCanvas.getContext('2d');
+var dctx = drawCanvas.getContext('2d');
+
+// ---------- モード・ツール ----------
+function setMode(m) {
+  mode = m;
+  document.body.className = (m === 'edit') ? 'edit' : '';
+  drawCanvas.style.pointerEvents = (m === 'read') ? 'none' : 'auto';
+  var b = document.getElementById('bMode');
+  b.textContent = (m === 'read') ? '読み出し' : '編集中';
+  b.className = (m === 'edit') ? 'on' : '';
+  current = null;
+  renderCurrent();
+}
+function setTool(t) {
+  tool = t;
+  ['pen', 'hl', 'text', 'eraser', 'lasso'].forEach(function (k) {
+    document.getElementById('t_' + k).className = (k === t) ? 'on' : '';
+  });
+  document.getElementById('lassoBtns').style.display = (t === 'lasso') ? 'inline' : 'none';
+  sel = null; lassoPts = null; moving = null;
+  renderSwatches();
+  if (items.length) redrawStrokes();
+}
+function renderSwatches() {
+  var box = document.getElementById('swatches');
+  var list = (tool === 'hl') ? HL_COLORS : COLORS;
+  var sel = (tool === 'hl') ? hlColor : color;
+  box.innerHTML = list.map(function (c) {
+    return '<button class="sw' + (c === sel ? ' on' : '') + '" style="background:' + c + '" onclick="pickColor(\'' + c + '\')"></button>';
+  }).join('');
+}
+function pickColor(c) {
+  if (tool === 'hl') hlColor = c; else color = c;
+  renderSwatches();
+}
+
+// 読み出しモード：左右スワイプでページ移動
+stage.addEventListener('touchstart', function (e) {
+  if (mode !== 'read' || e.touches.length !== 1) { swipe = null; return; }
+  swipe = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+}, { passive: true });
+stage.addEventListener('touchend', function (e) {
+  if (!swipe || e.changedTouches.length !== 1) return;
+  var dx = e.changedTouches[0].clientX - swipe.x;
+  var dy = e.changedTouches[0].clientY - swipe.y;
+  swipe = null;
+  if (Math.abs(dx) > 80 && Math.abs(dx) > Math.abs(dy) * 2) go(dx < 0 ? 1 : -1);
+}, { passive: true });
+
+// ---------- IndexedDB（自動保存） ----------
+function withStore(m, fn) {
+  return new Promise(function (res, rej) {
+    var req = indexedDB.open('pdfmemo', 1);
+    req.onupgradeneeded = function () { req.result.createObjectStore('kv'); };
+    req.onerror = function () { rej(req.error); };
+    req.onsuccess = function () {
+      var conn = req.result;
+      var tx = conn.transaction('kv', m);
+      var out;
+      try { out = fn(tx.objectStore('kv')); } catch (e) { conn.close(); rej(e); return; }
+      tx.oncomplete = function () { conn.close(); res(out ? out.result : undefined); };
+      tx.onerror = function () { conn.close(); rej(tx.error); };
+      tx.onabort = function () { conn.close(); rej(tx.error || new Error('中断されました')); };
+    };
+  });
+}
+function kvPut(k, v) { return withStore('readwrite', function (s) { return s.put(v, k); }); }
+function kvDel(k) { return withStore('readwrite', function (s) { return s.delete(k); }); }
+function kvGet(k) { return withStore('readonly', function (s) { return s.get(k); }); }
+function saveState() {
+  var meta = Object.keys(docs).map(function (k) { return { id: docs[k].id, name: docs[k].name }; });
+  return kvPut('state', { docs: meta, items: items, strokes: strokes }).catch(function (e) { console.log(e); });
+}
+function scheduleSave() { clearTimeout(saveTimer); saveTimer = setTimeout(saveState, 500); }
+async function loadState() {
+  var st = await kvGet('state');
+  if (!st) return;
+  items = st.items || [];
+  strokes = st.strokes || {};
+  for (var i = 0; i < st.docs.length; i++) {
+    var m = st.docs[i];
+    var bytes = await kvGet('doc:' + m.id);
+    if (!bytes) continue;
+    var pdf = await pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
+    docs[m.id] = { id: m.id, name: m.name, bytes: bytes, pdf: pdf };
+  }
+  items = items.filter(function (it) { return it.blank || docs[it.docId]; });
+  if (cur >= items.length) cur = 0;
+}
+
+// ---------- ページ追加 ----------
+function readFile(f) {
+  return new Promise(function (res, rej) {
+    var r = new FileReader();
+    r.onload = function () { res(r.result); };
+    r.onerror = function () { rej(r.error); };
+    r.readAsArrayBuffer(f);
+  });
+}
+document.getElementById('file').addEventListener('change', async function (e) {
+  var files = e.target.files;
+  for (var i = 0; i < files.length; i++) {
+    try {
+      var bytes = new Uint8Array(await readFile(files[i]));
+      var id = 'd' + Date.now() + i + Math.random().toString(36).slice(2, 6);
+      var pdf = await pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
+      await kvPut('doc:' + id, bytes);
+      docs[id] = { id: id, name: files[i].name, bytes: bytes, pdf: pdf };
+      for (var p = 0; p < pdf.numPages; p++) items.push({ id: 'i' + id + '_' + p, docId: id, pageIndex: p });
+    } catch (err) {
+      alert(files[i].name + ' を開けませんでした: ' + err.message);
+    }
+  }
+  e.target.value = '';
+  await saveState();
+  cur = Math.max(0, items.length - 1);
+  renderCurrent();
+});
+function addBlank() {
+  var id = 'b' + Date.now() + Math.random().toString(36).slice(2, 6);
+  var at = items.length ? cur + 1 : 0;
+  items.splice(at, 0, { id: id, blank: true });
+  cur = at;
+  scheduleSave();
+  renderCurrent();
+}
+
+// ---------- 表示 ----------
+function setCanvasSize(w, h) {
+  var dpr = Math.min(window.devicePixelRatio || 1, 2);
+  displayW = w; displayH = h;
+  [baseCanvas, drawCanvas].forEach(function (c) {
+    c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+    c.style.width = w + 'px'; c.style.height = h + 'px';
+  });
+  bctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  dctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return dpr;
+}
+function renderCurrent() {
+  var empty = document.getElementById('empty');
+  if (!items.length) {
+    wrap.style.display = 'none'; empty.style.display = 'block'; updateInfo(); return;
+  }
+  wrap.style.display = 'table'; empty.style.display = 'none';
+  sel = null; lassoPts = null; moving = null;
+  var it = items[cur];
+  var seq = ++renderSeq;
+  var availW = stage.clientWidth - 20;
+  if (it.blank) {
+    setCanvasSize(availW, availW * BLANK_H / BLANK_W);
+    bctx.fillStyle = '#fff'; bctx.fillRect(0, 0, displayW, displayH);
+    redrawStrokes(); updateInfo(); return;
+  }
+  docs[it.docId].pdf.getPage(it.pageIndex + 1).then(function (page) {
+    if (seq !== renderSeq) return;
+    var base = page.getViewport({ scale: 1 });
+    var cssScale = availW / base.width;
+    var dpr = setCanvasSize(availW, base.height * cssScale);
+    var vp = page.getViewport({ scale: cssScale * dpr });
+    bctx.setTransform(1, 0, 0, 1, 0, 0);
+    return page.render({ canvasContext: bctx, viewport: vp }).promise;
+  }).then(function () {
+    if (seq !== renderSeq) return;
+    redrawStrokes(); updateInfo();
+  });
+}
+function updateInfo() {
+  document.getElementById('info').textContent = items.length ? (cur + 1) + ' / ' + items.length : '-';
+}
+window.addEventListener('resize', function () { renderCurrent(); });
+function go(d) {
+  var n = cur + d;
+  if (n < 0 || n >= items.length) return;
+  cur = n; stage.scrollTop = 0; renderCurrent();
+}
+
+// ---------- ページ一覧 ----------
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; });
+}
+function itemLabel(it) {
+  return it.blank ? '白紙ページ' : esc(docs[it.docId].name) + ' p.' + (it.pageIndex + 1);
+}
+function togglePanel() {
+  var p = document.getElementById('panel');
+  if (p.style.display === 'block') { p.style.display = 'none'; return; }
+  renderPanel(); p.style.display = 'block';
+}
+function renderPanel() {
+  var p = document.getElementById('panel');
+  if (!items.length) { p.innerHTML = '<div class="row">ページがありません</div>'; return; }
+  p.innerHTML = items.map(function (it, i) {
+    return '<div class="row">' +
+      '<span class="name" onclick="jump(' + i + ')">' + (i + 1) + '. ' + itemLabel(it) + '</span>' +
+      '<button onclick="moveItem(' + i + ',-1)">↑</button>' +
+      '<button onclick="moveItem(' + i + ',1)">↓</button>' +
+      '<button onclick="removeItem(' + i + ')">✕</button></div>';
+  }).join('');
+}
+function jump(i) { cur = i; document.getElementById('panel').style.display = 'none'; renderCurrent(); }
+function moveItem(i, d) {
+  var j = i + d;
+  if (j < 0 || j >= items.length) return;
+  var t = items[i]; items[i] = items[j]; items[j] = t;
+  if (cur === i) cur = j; else if (cur === j) cur = i;
+  renderPanel(); updateInfo(); scheduleSave();
+}
+function removeItem(i) {
+  if (!confirm('このページを削除しますか？書き込みも消えます。')) return;
+  var id = items[i].id;
+  delete strokes[id]; delete history[id];
+  items.splice(i, 1);
+  if (i < cur) cur--;
+  if (cur >= items.length) cur = Math.max(0, items.length - 1);
+  var used = {};
+  items.forEach(function (it) { if (it.docId) used[it.docId] = true; });
+  Object.keys(docs).forEach(function (k) {
+    if (!used[k]) { delete docs[k]; kvDel('doc:' + k).catch(function () {}); }
+  });
+  renderPanel(); renderCurrent(); saveState();
+}
+
+// ---------- 描画の共通処理 ----------
+// s: {type:'pen', color, w, alpha, pts} / {type:'text', color, size, x, y, text}
+// 座標・太さは表示幅に対する割合で持つ（拡大縮小や書き出しに対応）
+function paintItem(ctx, s, W, H) {
+  ctx.globalAlpha = s.alpha || 1;
+  if (s.type === 'text') {
+    ctx.font = (s.size * W) + 'px sans-serif';
+    ctx.fillStyle = s.color; ctx.textBaseline = 'top';
+    var lines = s.text.split('\n');
+    for (var i = 0; i < lines.length; i++) ctx.fillText(lines[i], s.x * W, s.y * H + i * s.size * W * 1.25);
+  } else {
+    ctx.strokeStyle = s.color; ctx.lineWidth = s.w * W;
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.beginPath();
+    var p0 = s.pts[0];
+    ctx.moveTo(p0[0] * W, p0[1] * H);
+    if (s.pts.length === 1) ctx.lineTo(p0[0] * W, p0[1] * H);
+    for (var k = 1; k < s.pts.length; k++) ctx.lineTo(s.pts[k][0] * W, s.pts[k][1] * H);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+function redrawStrokes() {
+  dctx.clearRect(0, 0, displayW, displayH);
+  if (!items.length) return;
+  (strokes[items[cur].id] || []).forEach(function (s) { paintItem(dctx, s, displayW, displayH); });
+  if (current) paintItem(dctx, current, displayW, displayH);
+  drawLassoOverlay();
+}
+
+// ---------- なげなわ ----------
+function drawLassoOverlay() {
+  if (lassoPts && lassoPts.length > 1) {
+    dctx.save();
+    dctx.setLineDash([6, 4]); dctx.strokeStyle = '#2060e0'; dctx.lineWidth = 1.5;
+    dctx.beginPath();
+    dctx.moveTo(lassoPts[0][0] * displayW, lassoPts[0][1] * displayH);
+    for (var i = 1; i < lassoPts.length; i++) dctx.lineTo(lassoPts[i][0] * displayW, lassoPts[i][1] * displayH);
+    dctx.stroke(); dctx.restore();
+  }
+  var b = selBox();
+  if (b) {
+    dctx.save();
+    dctx.setLineDash([6, 4]); dctx.strokeStyle = '#2060e0'; dctx.lineWidth = 1.5;
+    dctx.strokeRect(b.x - 6, b.y - 6, b.w + 12, b.h + 12);
+    dctx.restore();
+  }
+}
+function itemBox(s) {
+  if (s.type === 'text') return textBox(s);
+  var m = s.w * displayW / 2, x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  s.pts.forEach(function (q) {
+    var x = q[0] * displayW, y = q[1] * displayH;
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  });
+  return { x: x0 - m, y: y0 - m, w: x1 - x0 + 2 * m, h: y1 - y0 + 2 * m };
+}
+function selBox() {
+  if (!sel || !sel.length) return null;
+  var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+  sel.forEach(function (s) {
+    var b = itemBox(s);
+    if (b.x < x0) x0 = b.x; if (b.y < y0) y0 = b.y;
+    if (b.x + b.w > x1) x1 = b.x + b.w; if (b.y + b.h > y1) y1 = b.y + b.h;
+  });
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+function inPolygon(poly, x, y) {
+  var inside = false;
+  for (var i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    var xi = poly[i][0], yi = poly[i][1], xj = poly[j][0], yj = poly[j][1];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+function finishLasso() {
+  if (!lassoPts || lassoPts.length < 3) { lassoPts = null; sel = null; redrawStrokes(); return; }
+  var poly = lassoPts;
+  sel = curStrokes().filter(function (s) {
+    if (s.type === 'text') {
+      var b = textBox(s);
+      return inPolygon(poly, (b.x + b.w / 2) / displayW, (b.y + b.h / 2) / displayH);
+    }
+    var n = 0;
+    s.pts.forEach(function (q) { if (inPolygon(poly, q[0], q[1])) n++; });
+    return n > s.pts.length / 2; // 半分より多く囲まれていれば選択
+  });
+  if (!sel.length) sel = null;
+  lassoPts = null;
+  redrawStrokes();
+}
+function moveSel(dx, dy) {
+  sel.forEach(function (s) {
+    if (s.type === 'text') { s.x += dx; s.y += dy; }
+    else s.pts = s.pts.map(function (q) { return [q[0] + dx, q[1] + dy]; });
+  });
+}
+function selDelete() {
+  if (!sel) return;
+  snapshot();
+  strokes[curId()] = curStrokes().filter(function (s) { return sel.indexOf(s) < 0; });
+  sel = null; redrawStrokes(); scheduleSave();
+}
+function selCopy() {
+  if (!sel) { alert('先になげなわで囲んで選択してください'); return; }
+  clipboard = JSON.stringify(sel);
+  alert('コピーしました。貼り付けたいページで「貼り付け」を押してください');
+}
+function selPaste() {
+  if (!clipboard || !items.length) return;
+  snapshot();
+  var list = JSON.parse(clipboard);
+  list.forEach(function (s) { // 少しずらして貼り付け
+    if (s.type === 'text') { s.x += 0.02; s.y += 0.02; }
+    else s.pts = s.pts.map(function (q) { return [q[0] + 0.02, q[1] + 0.02]; });
+  });
+  Array.prototype.push.apply(curStrokes(), list);
+  sel = list;
+  redrawStrokes(); scheduleSave();
+}
+function textBox(s) {
+  dctx.font = (s.size * displayW) + 'px sans-serif';
+  var lines = s.text.split('\n'), w = 0;
+  lines.forEach(function (l) { w = Math.max(w, dctx.measureText(l).width); });
+  return { x: s.x * displayW, y: s.y * displayH, w: w, h: s.size * displayW * 1.25 * lines.length };
+}
+function textHit(s, px, py) {
+  var b = textBox(s);
+  return px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h;
+}
+
+// ---------- 取り消し・やり直し ----------
+function curId() { return items[cur].id; }
+function curStrokes() { var id = curId(); return strokes[id] || (strokes[id] = []); }
+function hist() { var id = curId(); return history[id] || (history[id] = { undo: [], redo: [] }); }
+function snapshot() {
+  var h = hist();
+  h.undo.push(JSON.stringify(curStrokes()));
+  if (h.undo.length > 40) h.undo.shift();
+  h.redo = [];
+}
+function undo() {
+  if (!items.length) return;
+  var h = hist();
+  if (!h.undo.length) return;
+  h.redo.push(JSON.stringify(curStrokes()));
+  strokes[curId()] = JSON.parse(h.undo.pop());
+  sel = null; redrawStrokes(); scheduleSave();
+}
+function redo() {
+  if (!items.length) return;
+  var h = hist();
+  if (!h.redo.length) return;
+  h.undo.push(JSON.stringify(curStrokes()));
+  strokes[curId()] = JSON.parse(h.redo.pop());
+  sel = null; redrawStrokes(); scheduleSave();
+}
+
+// ---------- 消しゴム ----------
+function eraseAt(p) {
+  var list = curStrokes();
+  var px = p[0] * displayW, py = p[1] * displayH;
+  var r = Math.max(8, widthPx * 2.5); // 消しゴムの大きさは太さスライダーに連動
+  var out = [], changed = false;
+  list.forEach(function (s) {
+    if (s.type === 'text') {
+      if (textHit(s, px, py)) changed = true; else out.push(s);
+      return;
+    }
+    var inside = s.pts.map(function (q) {
+      var dx = (q[0] - p[0]) * displayW, dy = (q[1] - p[1]) * displayH;
+      return dx * dx + dy * dy < r * r;
+    });
+    var any = inside.some(function (v) { return v; });
+    if (!any) { out.push(s); return; }
+    changed = true;
+    if (eraseMode === 'stroke') return; // 線ごと消す
+    // 触れた所だけ：触れた点を抜いて、残りを分割する
+    var seg = [];
+    for (var i = 0; i < s.pts.length; i++) {
+      if (inside[i]) {
+        if (seg.length >= 2) out.push({ type: 'pen', color: s.color, w: s.w, alpha: s.alpha, pts: seg });
+        seg = [];
+      } else seg.push(s.pts[i]);
+    }
+    if (seg.length >= 2) out.push({ type: 'pen', color: s.color, w: s.w, alpha: s.alpha, pts: seg });
+  });
+  if (changed) { strokes[curId()] = out; redrawStrokes(); }
+  return changed;
+}
+
+// ---------- タッチ操作（編集モード） ----------
+var eraseSnap = false;
+function pos(t) {
+  var r = drawCanvas.getBoundingClientRect();
+  return [(t.clientX - r.left) / displayW, (t.clientY - r.top) / displayH];
+}
+drawCanvas.addEventListener('touchstart', function (e) {
+  if (!items.length || mode !== 'edit' || tool === 'text') return;
+  if (e.touches.length !== 1) { current = null; redrawStrokes(); return; } // 2本指はスクロール
+  e.preventDefault();
+  var p = pos(e.touches[0]);
+  if (tool === 'lasso') {
+    var b = selBox();
+    var px = p[0] * displayW, py = p[1] * displayH;
+    if (b && px >= b.x - 10 && px <= b.x + b.w + 10 && py >= b.y - 10 && py <= b.y + b.h + 10) {
+      snapshot(); moving = { last: p, moved: false }; // 枠の中：移動
+    } else {
+      sel = null; lassoPts = [p]; // 枠の外：新しく囲む
+    }
+    redrawStrokes();
+    return;
+  }
+  if (tool === 'eraser') { snapshot(); eraseSnap = true; eraseAt(p); return; }
+  var hl = (tool === 'hl');
+  current = { type: 'pen', color: hl ? hlColor : color, w: (hl ? widthPx * 4 : widthPx) / displayW, alpha: hl ? 0.35 : 1, pts: [p] };
+  redrawStrokes();
+}, { passive: false });
+drawCanvas.addEventListener('touchmove', function (e) {
+  if (mode !== 'edit' || tool === 'text' || e.touches.length !== 1) return;
+  e.preventDefault();
+  var p = pos(e.touches[0]);
+  if (tool === 'lasso') {
+    if (moving) {
+      moveSel(p[0] - moving.last[0], p[1] - moving.last[1]);
+      moving.last = p; moving.moved = true;
+    } else if (lassoPts) {
+      lassoPts.push(p);
+    }
+    redrawStrokes();
+    return;
+  }
+  if (tool === 'eraser') { eraseAt(p); return; }
+  if (!current) return;
+  current.pts.push(p);
+  if (current.alpha < 1) { redrawStrokes(); return; }
+  var a = current.pts[current.pts.length - 2];
+  dctx.strokeStyle = current.color; dctx.lineWidth = current.w * displayW;
+  dctx.lineCap = 'round'; dctx.lineJoin = 'round';
+  dctx.beginPath(); dctx.moveTo(a[0] * displayW, a[1] * displayH); dctx.lineTo(p[0] * displayW, p[1] * displayH); dctx.stroke();
+}, { passive: false });
+function endTouch(e) {
+  if (e.touches.length !== 0) return;
+  if (tool === 'lasso') {
+    if (moving) {
+      if (!moving.moved) hist().undo.pop(); // 動かしていなければ履歴を戻す
+      else scheduleSave();
+      moving = null;
+    } else if (lassoPts) {
+      finishLasso();
+    }
+    return;
+  }
+  if (eraseSnap) { eraseSnap = false; scheduleSave(); }
+  if (current) {
+    snapshot();
+    curStrokes().push(current);
+    current = null;
+    redrawStrokes(); scheduleSave();
+  }
+}
+drawCanvas.addEventListener('touchend', endTouch);
+drawCanvas.addEventListener('touchcancel', endTouch);
+
+// 文字ツール：タップで入力、既存の文字をタップで編集（空にすると削除）
+drawCanvas.addEventListener('click', function (e) {
+  if (!items.length || mode !== 'edit' || tool !== 'text') return;
+  var r = drawCanvas.getBoundingClientRect();
+  var p = [(e.clientX - r.left) / displayW, (e.clientY - r.top) / displayH];
+  var px = p[0] * displayW, py = p[1] * displayH;
+  var list = curStrokes(), hit = null;
+  for (var i = list.length - 1; i >= 0; i--) {
+    if (list[i].type === 'text' && textHit(list[i], px, py)) { hit = list[i]; break; }
+  }
+  var input = prompt(hit ? '文字を編集（空にすると削除）' : '入力する文字', hit ? hit.text : '');
+  if (input === null) return;
+  snapshot();
+  if (hit) {
+    if (input.trim() === '') strokes[curId()] = list.filter(function (s) { return s !== hit; });
+    else { hit.text = input; hit.color = color; hit.size = textPx / displayW; }
+  } else if (input.trim() !== '') {
+    list.push({ type: 'text', color: color, size: textPx / displayW, x: p[0], y: p[1], text: input });
+  }
+  redrawStrokes(); scheduleSave();
+});
+
+// ---------- 書き出し（すべてのページを1つのPDFに） ----------
+function dataUrlToBytes(u) {
+  var b = atob(u.split(',')[1]), a = new Uint8Array(b.length);
+  for (var i = 0; i < b.length; i++) a[i] = b.charCodeAt(i);
+  return a;
+}
+async function exportPdf() {
+  if (!items.length) { alert('ページがありません'); return; }
+  var w = window.open('', '_blank'); // タップ直後に開いてブロックを避ける
+  try {
+    var out = await PDFLib.PDFDocument.create();
+    var srcCache = {}, S = 2;
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i], page;
+      if (it.blank) {
+        page = out.addPage([BLANK_W, BLANK_H]);
+      } else {
+        if (!srcCache[it.docId]) srcCache[it.docId] = await PDFLib.PDFDocument.load(docs[it.docId].bytes.slice(0), { ignoreEncryption: true });
+        var copied = await out.copyPages(srcCache[it.docId], [it.pageIndex]);
+        page = out.addPage(copied[0]);
+      }
+      var size = page.getSize();
+      var list = strokes[it.id] || [];
+      if (list.length) {
+        var c = document.createElement('canvas');
+        c.width = Math.round(size.width * S); c.height = Math.round(size.height * S);
+        var cx = c.getContext('2d');
+        cx.setTransform(S, 0, 0, S, 0, 0);
+        list.forEach(function (s) { paintItem(cx, s, size.width, size.height); });
+        var png = await out.embedPng(dataUrlToBytes(c.toDataURL('image/png')));
+        page.drawImage(png, { x: 0, y: 0, width: size.width, height: size.height });
+      }
+    }
+    var bytes = await out.save();
+    if (w) w.location.href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+  } catch (err) {
+    if (w) w.close();
+    alert('書き出しに失敗しました: ' + err.message);
+  }
+}
+
+// ---------- 起動 ----------
+(async function init() {
+  renderSwatches();
+  setMode('read');
+  try { await loadState(); } catch (e) { console.log(e); }
+  renderCurrent();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+})();
+</script>
+</body>
+</html>
