@@ -379,7 +379,9 @@ function updateVisible() {
     if (y0 <= centerY && y1 >= centerY) d = 0;
     if (d < bestD) { bestD = d; bestI = i; }
   });
-  if (!current && !moving && !scaling && !lassoPts && bestI !== cur) { cur = bestI; clearSel(); }
+  // 読み出しモードでは画面中央のページを「今のページ」にする。
+  // 編集モードでは最後に触ったページを保つ（戻す・やり直すがそのページに効くように）
+  if (mode === 'read' && bestI !== cur) { cur = bestI; clearSel(); }
   updateInfo();
 }
 stage.addEventListener('scroll', function () {
@@ -513,6 +515,7 @@ function snapshot() {
 }
 function undo() {
   if (!items.length) return;
+  activate(cur);
   var h = hist();
   if (!h.undo.length) return;
   h.redo.push(JSON.stringify(curStrokes()));
@@ -521,6 +524,7 @@ function undo() {
 }
 function redo() {
   if (!items.length) return;
+  activate(cur);
   var h = hist();
   if (!h.redo.length) return;
   h.undo.push(JSON.stringify(curStrokes()));
@@ -651,6 +655,7 @@ function moveSel(dx, dy) {
 }
 function selDelete() {
   if (!sel) return;
+  activate(cur);
   snapshot();
   strokes[curId()] = curStrokes().filter(function (s) { return sel.indexOf(s) < 0; });
   sel = null; redrawStrokes(); scheduleSave();

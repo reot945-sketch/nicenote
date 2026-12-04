@@ -1,4 +1,4 @@
-var CACHE = 'pdfmemo-v10';
+var CACHE = 'pdfmemo-v11';
 var FILES = [
   './',
   './index.html',
