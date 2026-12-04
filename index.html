@@ -64,9 +64,10 @@ body.edit #panel{top:88px}
     <button onclick="selCopy()">コピー</button>
     <button onclick="selPaste()">貼り付け</button>
   </span>
+  <label class="btn">画像<input type="file" id="imgFile" accept="image/*" style="display:none"></label>
   <span id="swatches"></span>
-  <span class="lbl">太さ</span><input type="range" id="rWidth" min="1" max="24" step="0.5" value="2.5" oninput="widthPx=Number(this.value)">
-  <span class="lbl">文字</span><input type="range" id="rText" min="10" max="60" step="1" value="18" oninput="textPx=Number(this.value)">
+  <span class="lbl">太さ</span><input type="range" id="rWidth" min="1" max="24" step="0.5" value="2.5" oninput="widthPx=Number(this.value);applySel('w')" onchange="applySelDone()">
+  <span class="lbl">文字</span><input type="range" id="rText" min="10" max="60" step="1" value="18" oninput="textPx=Number(this.value);applySel('t')" onchange="applySelDone()">
   <button onclick="undo()">戻す</button>
   <button onclick="redo()">やり直す</button>
 </div>
@@ -107,7 +108,8 @@ var mode = 'read';
 var tool = 'pen', eraseMode = 'stroke', color = '#000000', hlColor = '#ffff00';
 var widthPx = 2.5, textPx = 18;
 var current = null, displayW = 1, displayH = 1, dctx = null, saveTimer = null;
-var sel = null, lassoPts = null, moving = null, clipboard = null; // なげなわ用
+var sel = null, lassoPts = null, moving = null, scaling = null, clipboard = null, selSnap = false; // なげなわ用
+var images = {}; // imgId -> {img: Image}
 
 var stage = document.getElementById('stage');
 var col = document.getElementById('col');
@@ -139,7 +141,23 @@ function renderSwatches() {
     return '<button class="sw' + (c === s ? ' on' : '') + '" style="background:' + c + '" onclick="pickColor(\'' + c + '\')"></button>';
   }).join('');
 }
-function pickColor(c) { if (tool === 'hl') hlColor = c; else color = c; renderSwatches(); }
+function pickColor(c) { if (tool === 'hl') hlColor = c; else color = c; renderSwatches(); applySel('c'); applySelDone(); }
+
+// 選択中のものに、太さ・文字サイズ・色の変更を反映する
+function applySel(kind) {
+  if (!sel || !sel.length) return;
+  if (!selSnap) { snapshot(); selSnap = true; }
+  sel.forEach(function (s) {
+    if (kind === 'w' && s.type === 'pen') s.w = (s.alpha < 1 ? widthPx * 4 : widthPx) / displayW;
+    if (kind === 't' && s.type === 'text') s.size = textPx / displayW;
+    if (kind === 'c') {
+      if (s.type === 'text') s.color = color;
+      if (s.type === 'pen') s.color = (s.alpha < 1) ? hlColor : color;
+    }
+  });
+  redrawStrokes();
+}
+function applySelDone() { if (selSnap) { selSnap = false; scheduleSave(); } }
 
 // ---------- IndexedDB（自動保存） ----------
 function withStore(m, fn) {
@@ -213,6 +231,70 @@ document.getElementById('file').addEventListener('change', async function (e) {
   rebuild();
   if (items.length > first) scrollToPage(first);
 });
+// ---------- 画像 ----------
+function loadImage(src) {
+  return new Promise(function (res, rej) {
+    var im = new Image();
+    im.onload = function () { res(im); };
+    im.onerror = function () { rej(new Error('画像を読み込めませんでした')); };
+    im.src = src;
+  });
+}
+// 大きすぎる画像は縮小してから保存する（メモリ節約）
+function readImageScaled(f, max) {
+  return new Promise(function (res, rej) {
+    var r = new FileReader();
+    r.onload = function () {
+      loadImage(r.result).then(function (im) {
+        var s = Math.min(1, max / Math.max(im.width, im.height));
+        var c = document.createElement('canvas');
+        c.width = Math.round(im.width * s); c.height = Math.round(im.height * s);
+        c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+        res(c.toDataURL(f.type === 'image/png' ? 'image/png' : 'image/jpeg', 0.85));
+      }).catch(rej);
+    };
+    r.onerror = function () { rej(r.error); };
+    r.readAsDataURL(f);
+  });
+}
+document.getElementById('imgFile').addEventListener('change', async function (e) {
+  var f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  if (!items.length) { alert('先にPDFか白紙ページを追加してください'); return; }
+  try {
+    var dataUrl = await readImageScaled(f, 1200);
+    var id = 'g' + Date.now() + Math.random().toString(36).slice(2, 6);
+    await kvPut('img:' + id, dataUrl);
+    var img = await loadImage(dataUrl);
+    images[id] = { img: img };
+    if (mode !== 'edit') setMode('edit');
+    activate(cur);
+    var wW = 0.5, hW = 0.5 * img.height / img.width; // 幅は表示幅の割合で持つ
+    var item = { type: 'image', imgId: id, x: 0.25, y: 0.5 - (hW * displayW / displayH) / 2, wW: wW, hW: hW };
+    snapshot();
+    curStrokes().push(item);
+    setTool('lasso');
+    sel = [item]; // そのまま移動・拡大縮小できるように選択状態にする
+    redrawStrokes(); scheduleSave();
+  } catch (err) {
+    alert('画像を追加できませんでした: ' + err.message);
+  }
+});
+async function loadImages() {
+  var ids = {};
+  Object.keys(strokes).forEach(function (k) {
+    strokes[k].forEach(function (s) { if (s.type === 'image') ids[s.imgId] = true; });
+  });
+  var keys = Object.keys(ids);
+  for (var i = 0; i < keys.length; i++) {
+    try {
+      var du = await kvGet('img:' + keys[i]);
+      if (du) images[keys[i]] = { img: await loadImage(du) };
+    } catch (e) { console.log(e); }
+  }
+}
+
 function addBlank() {
   var id = 'b' + Date.now() + Math.random().toString(36).slice(2, 6);
   var at = items.length ? cur + 1 : 0;
@@ -297,7 +379,7 @@ function updateVisible() {
     if (y0 <= centerY && y1 >= centerY) d = 0;
     if (d < bestD) { bestD = d; bestI = i; }
   });
-  if (!current && !moving && !lassoPts && bestI !== cur) { cur = bestI; clearSel(); }
+  if (!current && !moving && !scaling && !lassoPts && bestI !== cur) { cur = bestI; clearSel(); }
   updateInfo();
 }
 stage.addEventListener('scroll', function () {
@@ -368,7 +450,10 @@ function removeItem(i) {
 // 座標・太さは表示幅に対する割合で持つ（拡大縮小や書き出しに対応）
 function paintItem(ctx, s, W, H) {
   ctx.globalAlpha = s.alpha || 1;
-  if (s.type === 'text') {
+  if (s.type === 'image') {
+    var im = images[s.imgId];
+    if (im && im.img) ctx.drawImage(im.img, s.x * W, s.y * H, s.wW * W, s.hW * W);
+  } else if (s.type === 'text') {
     ctx.font = (s.size * W) + 'px sans-serif';
     ctx.fillStyle = s.color; ctx.textBaseline = 'top';
     var lines = s.text.split('\n');
@@ -410,10 +495,11 @@ function textBox(s) {
   lines.forEach(function (l) { w = Math.max(w, dctx.measureText(l).width); });
   return { x: s.x * displayW, y: s.y * displayH, w: w, h: s.size * displayW * 1.25 * lines.length };
 }
-function textHit(s, px, py) {
-  var b = textBox(s);
+function boxHit(s, px, py) {
+  var b = itemBox(s);
   return px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h;
 }
+function textHit(s, px, py) { return boxHit(s, px, py); }
 
 // ---------- 取り消し・やり直し ----------
 function curId() { return items[cur].id; }
@@ -449,8 +535,8 @@ function eraseAt(p) {
   var r = Math.max(8, widthPx * 2.5); // 消しゴムの大きさは太さスライダーに連動
   var out = [], changed = false;
   list.forEach(function (s) {
-    if (s.type === 'text') {
-      if (textHit(s, px, py)) changed = true; else out.push(s);
+    if (s.type === 'text' || s.type === 'image') {
+      if (boxHit(s, px, py)) changed = true; else out.push(s);
       return;
     }
     var inside = s.pts.map(function (q) {
@@ -475,7 +561,26 @@ function eraseAt(p) {
 }
 
 // ---------- なげなわ ----------
-function clearSel() { sel = null; lassoPts = null; moving = null; }
+function clearSel() { sel = null; lassoPts = null; moving = null; scaling = null; }
+var HANDLE = 16; // 拡大縮小つまみの大きさ
+function handleRect() {
+  var b = selBox();
+  if (!b) return null;
+  return { x: b.x + b.w + 6 - HANDLE / 2, y: b.y + b.h + 6 - HANDLE / 2, w: HANDLE, h: HANDLE };
+}
+// 選択中のものを、原点(ox,oy)を中心に f 倍する（座標は割合）
+function scaleSel(ox, oy, f) {
+  sel.forEach(function (s) {
+    if (s.type === 'pen') {
+      s.pts = s.pts.map(function (q) { return [ox + (q[0] - ox) * f, oy + (q[1] - oy) * f]; });
+      s.w *= f;
+    } else {
+      s.x = ox + (s.x - ox) * f; s.y = oy + (s.y - oy) * f;
+      if (s.type === 'text') s.size *= f;
+      else { s.wW *= f; s.hW *= f; }
+    }
+  });
+}
 function drawLassoOverlay(pg) {
   var c = pg.dctx;
   if (lassoPts && lassoPts.length > 1) {
@@ -487,11 +592,16 @@ function drawLassoOverlay(pg) {
   var b = selBox();
   if (b) {
     c.save(); c.setLineDash([6, 4]); c.strokeStyle = '#2060e0'; c.lineWidth = 1.5;
-    c.strokeRect(b.x - 6, b.y - 6, b.w + 12, b.h + 12); c.restore();
+    c.strokeRect(b.x - 6, b.y - 6, b.w + 12, b.h + 12);
+    var h = handleRect();
+    c.setLineDash([]); c.fillStyle = '#2060e0';
+    c.fillRect(h.x, h.y, h.w, h.h); // 右下のつまみ
+    c.restore();
   }
 }
 function itemBox(s) {
   if (s.type === 'text') return textBox(s);
+  if (s.type === 'image') return { x: s.x * displayW, y: s.y * displayH, w: s.wW * displayW, h: s.hW * displayW };
   var m = s.w * displayW / 2, x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
   s.pts.forEach(function (q) {
     var x = q[0] * displayW, y = q[1] * displayH;
@@ -521,8 +631,8 @@ function finishLasso() {
   if (!lassoPts || lassoPts.length < 3) { lassoPts = null; sel = null; redrawStrokes(); return; }
   var poly = lassoPts;
   sel = curStrokes().filter(function (s) {
-    if (s.type === 'text') {
-      var b = textBox(s);
+    if (s.type === 'text' || s.type === 'image') {
+      var b = itemBox(s);
       return inPolygon(poly, (b.x + b.w / 2) / displayW, (b.y + b.h / 2) / displayH);
     }
     var n = 0;
@@ -583,9 +693,13 @@ stage.addEventListener('touchstart', function (e) {
   activate(i);
   var p = pos(e.touches[0]);
   if (tool === 'lasso') {
-    var b = selBox();
+    var b = selBox(), hr = handleRect();
     var px = p[0] * displayW, py = p[1] * displayH;
-    if (b && px >= b.x - 10 && px <= b.x + b.w + 10 && py >= b.y - 10 && py <= b.y + b.h + 10) {
+    if (hr && px >= hr.x - 12 && px <= hr.x + hr.w + 12 && py >= hr.y - 12 && py <= hr.y + hr.h + 12) {
+      // つまみ：枠の左上を原点に拡大縮小
+      snapshot();
+      scaling = { ox: (b.x - 6) / displayW, oy: (b.y - 6) / displayH, last: p, moved: false };
+    } else if (b && px >= b.x - 10 && px <= b.x + b.w + 10 && py >= b.y - 10 && py <= b.y + b.h + 10) {
       snapshot(); moving = { last: p, moved: false }; // 枠の中：移動
     } else {
       sel = null; lassoPts = [p]; // 枠の外：新しく囲む
@@ -600,11 +714,16 @@ stage.addEventListener('touchstart', function (e) {
 }, { passive: false });
 stage.addEventListener('touchmove', function (e) {
   if (mode !== 'edit' || tool === 'text' || e.touches.length !== 1) return;
-  if (!current && !moving && !lassoPts && !eraseSnap) return;
+  if (!current && !moving && !scaling && !lassoPts && !eraseSnap) return;
   e.preventDefault();
   var p = pos(e.touches[0]);
   if (tool === 'lasso') {
-    if (moving) {
+    if (scaling) {
+      var d0 = Math.max(0.02, Math.hypot((scaling.last[0] - scaling.ox) * displayW, (scaling.last[1] - scaling.oy) * displayH));
+      var d1 = Math.max(0.02, Math.hypot((p[0] - scaling.ox) * displayW, (p[1] - scaling.oy) * displayH));
+      scaleSel(scaling.ox, scaling.oy, d1 / d0);
+      scaling.last = p; scaling.moved = true;
+    } else if (moving) {
       moveSel(p[0] - moving.last[0], p[1] - moving.last[1]);
       moving.last = p; moving.moved = true;
     } else if (lassoPts) lassoPts.push(p);
@@ -623,7 +742,10 @@ stage.addEventListener('touchmove', function (e) {
 function endTouch(e) {
   if (e.touches.length !== 0) return;
   if (tool === 'lasso') {
-    if (moving) {
+    if (scaling) {
+      if (!scaling.moved) hist().undo.pop(); else scheduleSave();
+      scaling = null;
+    } else if (moving) {
       if (!moving.moved) hist().undo.pop(); // 動かしていなければ履歴を戻す
       else scheduleSave();
       moving = null;
@@ -711,7 +833,7 @@ async function exportPdf() {
 (async function init() {
   renderSwatches();
   document.body.className = '';
-  try { await loadState(); } catch (e) { console.log(e); }
+  try { await loadState(); await loadImages(); } catch (e) { console.log(e); }
   // 以前の版で保存したPDFページは縦横比が未記録なので、ここで測る
   for (var i = 0; i < items.length; i++) {
     var it = items[i];
